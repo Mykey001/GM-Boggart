@@ -1,0 +1,1 @@
+Use thhe GARCH variants or exponentially weighted moving average (RiskMetrics λ = 0.94) in the money maker model so that we can detect patterns that undergo the losses and those that are present for wins

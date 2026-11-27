@@ -1,0 +1,24 @@
+feature,description,available_at
+dir,30m feature: dir,entry+30min
+boost,30m feature: boost,entry+30min
+lot,30m feature: lot,entry+30min
+mfe_30m,30m feature: mfe_30m,entry+30min
+mae_30m,30m feature: mae_30m,entry+30min
+mfe_mae_ratio_30m,30m feature: mfe_mae_ratio_30m,entry+30min
+current_pl_30m,30m feature: current_pl_30m,entry+30min
+mfe_30m_norm,30m feature: mfe_30m_norm,entry+30min
+mae_30m_norm,30m feature: mae_30m_norm,entry+30min
+current_pl_30m_norm,30m feature: current_pl_30m_norm,entry+30min
+dist_to_target_30m,30m feature: dist_to_target_30m,entry+30min
+dist_to_loss_30m,30m feature: dist_to_loss_30m,entry+30min
+dist_to_target_norm,30m feature: dist_to_target_norm,entry+30min
+dist_to_loss_norm,30m feature: dist_to_loss_norm,entry+30min
+rv_30m,30m feature: rv_30m,entry+30min
+rv_30m_norm,30m feature: rv_30m_norm,entry+30min
+skew_30m,30m feature: skew_30m,entry+30min
+kurt_30m,30m feature: kurt_30m,entry+30min
+down_share_30m,30m feature: down_share_30m,entry+30min
+wick_asym_30m,30m feature: wick_asym_30m,entry+30min
+leverage_30m,30m feature: leverage_30m,entry+30min
+bars_in_window,30m feature: bars_in_window,entry+30min
+window_complete,30m feature: window_complete,entry+30min

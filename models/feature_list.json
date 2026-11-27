@@ -1,0 +1,1 @@
+["dir", "boost", "lot", "mfe_30m", "mae_30m", "mfe_mae_ratio_30m", "current_pl_30m", "mfe_30m_norm", "mae_30m_norm", "current_pl_30m_norm", "dist_to_target_30m", "dist_to_loss_30m", "dist_to_target_norm", "dist_to_loss_norm", "rv_30m", "rv_30m_norm", "skew_30m", "kurt_30m", "down_share_30m", "wick_asym_30m", "leverage_30m", "bars_in_window", "window_complete"]

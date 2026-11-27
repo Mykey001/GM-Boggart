@@ -1,0 +1,17 @@
+{
+  "created": "2026-11-25T15:51:02.948201",
+  "warning": "TEMPORAL LEAKAGE: Train (2024-2025) comes AFTER Test (2023). This violates 'train on past, test on future'. Results will be optimistically biased. Use only with explicit awareness.",
+  "primary_split": {
+    "train_period": "2024-01-01 to 2025-12-31",
+    "test_period": "2023-01-01 to 2023-12-31",
+    "holdout_period": "2026-01-01 to 2026-11-25",
+    "train_count": 558,
+    "test_count": 321,
+    "holdout_count": 230,
+    "split_type": "user_requested_leaky",
+    "description": "Train on 2024-2025 (positive regime), test on 2023 (negative regime). TEMPORALLY INVALID - train sees future regime info."
+  },
+  "total_trades": 1109,
+  "embargo_days": 0,
+  "leakage_flag": true
+}

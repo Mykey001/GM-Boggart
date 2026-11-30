@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Data files - Large files that shouldn't be committed
+*.npz
+*.csv
+
+# Jupyter Notebooks
+.ipynb_checkpoints
+
+# Environment
+.env
+.venv
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# PDFs and documents
+*.pdf
+
+# Large model files
+models/
+regime models/
+
+# Generated files
+*.tmp
+*.temp

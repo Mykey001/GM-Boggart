@@ -41,8 +41,9 @@ except Exception:  # MT5 optional until backtest/live is used
 # Make the strategy + regime modules importable
 # -----------------------------------------------------------------------------
 HERE = Path(__file__).resolve().parent
-PARENT = HERE.parent          # regime_monitor/
-for _p in (str(HERE), str(PARENT)):
+PARENT = HERE.parent          # regime_monitor/strategy/
+GRANDPARENT = HERE.parent.parent  # regime_monitor/ (where regime_predictor.py lives)
+for _p in (str(HERE), str(PARENT), str(GRANDPARENT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -53,6 +54,11 @@ except Exception as exc:  # pragma: no cover - import guard
     _IMPORT_ERROR = exc
 else:
     _IMPORT_ERROR = None
+
+# Add grandparent directory (regime_monitor/) to path for regime_predictor import
+REGIME_PARENT = HERE.parent.parent
+if str(REGIME_PARENT) not in sys.path:
+    sys.path.insert(0, str(REGIME_PARENT))
 
 try:
     from regime_predictor import RegimePredictor  # noqa: F401
@@ -292,11 +298,14 @@ def _load_m15_for_regime():
     return None
 
 
-def _regime_at(ts: pd.Timestamp, regime_df: pd.DataFrame):
+def _regime_at(ts, regime_df: pd.DataFrame):
+    """Get regime at timestamp. Accepts both pd.Timestamp and Python datetime."""
     if regime_df is None or regime_df.empty:
         return "RANGE", 0.0
+    # Convert to pd.Timestamp for searchsorted compatibility
+    ts_pd = pd.Timestamp(ts)
     idx = regime_df.index
-    pos = idx.searchsorted(ts, side="right") - 1
+    pos = idx.searchsorted(ts_pd, side="right") - 1
     if pos < 0:
         pos = 0
     row = regime_df.iloc[pos]
@@ -324,6 +333,21 @@ def sidebar_config():
     use_regime_filter = st.sidebar.checkbox("Enable ML regime filter (skip RANGE)", value=True)
     atr_only = st.sidebar.checkbox("Use ATR regime filter only (no ML)", value=False)
     boost = st.sidebar.checkbox("Enable boost (x2 lot & target)", value=True)
+
+    st.sidebar.markdown("### ATR Floor Filter")
+    atr_floor = st.sidebar.number_input("ATR floor ($/oz, 0=disabled)", 0.0, 20.0, 4.0, 0.5)
+    atr_floor_mode = st.sidebar.selectbox("Floor mode", ["dollar", "natr", "adaptive"], index=0)
+    if atr_floor_mode == "adaptive":
+        atr_floor_percentile = st.sidebar.number_input("Percentile", 5.0, 50.0, 20.0, 5.0)
+        atr_floor_lookback = st.sidebar.number_input("Lookback (M15 bars)", 50, 500, 200, 50)
+    else:
+        atr_floor_percentile = 20.0
+        atr_floor_lookback = 200
+
+    st.sidebar.markdown("### ML Exit Model")
+    ml_enabled = st.sidebar.checkbox("Enable ML exit model", value=False)
+    ml_threshold = st.sidebar.slider("ML exit threshold", 0.1, 0.9, 0.3, 0.05)
+    ml_max_losses = st.sidebar.number_input("Max consecutive ML losses/day", 1, 10, 3, 1)
 
     st.sidebar.markdown("### Risk")
     compound = st.sidebar.checkbox("Compounding sizing", value=False)
@@ -391,10 +415,77 @@ def sidebar_config():
         compound=compound, balance=balance, spread_k=spread_k,
         start_date=start_date, end_date=end_date, warmup=warmup,
         terminal_path=terminal_path,
+        # ATR Floor Filter
+        atr_floor=atr_floor, atr_floor_mode=atr_floor_mode,
+        atr_floor_percentile=atr_floor_percentile, atr_floor_lookback=atr_floor_lookback,
+        # ML Exit Model
+        ml_enabled=ml_enabled, ml_threshold=ml_threshold, ml_max_losses=ml_max_losses,
     )
 
 
 cfg = sidebar_config()
+
+# -----------------------------------------------------------------------------
+# M1 Data loader (cached)
+# -----------------------------------------------------------------------------
+@st.cache_data(show_spinner="Loading M1 history from cache...")
+def _load_m1_data(cfg: dict):
+    """Load M1 history using goldmine_standalone's loader. Returns dict with ts, tm, o, h, l, c, tv, sp."""
+    if gm is None:
+        return None
+    config = gm.Config()
+    config.symbol = cfg["symbol"]
+    # ATR Floor Filter
+    config.atr_floor = cfg.get("atr_floor", 4.0)
+    config.atr_floor_mode = cfg.get("atr_floor_mode", "dollar")
+    config.atr_floor_percentile = cfg.get("atr_floor_percentile", 20.0)
+    config.atr_floor_lookback = cfg.get("atr_floor_lookback", 200)
+
+    start = pd.Timestamp(cfg["start_date"]) - pd.Timedelta(days=cfg["warmup"])
+    try:
+        d = gm.load_history(
+            config, start.to_pydatetime(),
+            update=True, refresh=False, terminal=cfg["terminal_path"] or None,
+        )
+    except Exception:
+        d = gm.load_history(
+            config, start.to_pydatetime(),
+            update=False, refresh=True, terminal=cfg["terminal_path"] or None,
+        )
+    return d
+
+
+# -----------------------------------------------------------------------------
+# Timeframe aggregation (cached)
+# -----------------------------------------------------------------------------
+@st.cache_data(show_spinner=False)
+def _aggregate_tf(m1_dict: dict, tf_minutes: int, start_idx: int, end_idx: int):
+    """Aggregate M1 data to higher timeframe using goldmine's numba-accelerated agg().
+    Returns sliced arrays: O, H, L, C, TV, T0 (bar start times in minutes), gidx (M1->TF mapping)."""
+    if m1_dict is None:
+        return None
+    # gm.agg expects the full dict; we'll slice after aggregation to avoid re-aggregating
+    agg_result = gm.agg(m1_dict, tf_minutes)
+    # Slice to the requested window
+    gidx = agg_result["gidx"]
+    # Find which aggregated bars fall within [start_idx, end_idx) in M1 space
+    # gidx maps each M1 bar to its TF bar index
+    tf_start = int(gidx[start_idx]) if start_idx < len(gidx) else 0
+    tf_end = int(gidx[min(end_idx, len(gidx) - 1)]) + 1 if end_idx > 0 else 0
+    tf_end = min(tf_end, len(agg_result["O"]))
+
+    return dict(
+        O=agg_result["O"][tf_start:tf_end],
+        H=agg_result["H"][tf_start:tf_end],
+        L=agg_result["L"][tf_start:tf_end],
+        C=agg_result["C"][tf_start:tf_end],
+        TV=agg_result["TV"][tf_start:tf_end],
+        T0=agg_result["T0"][tf_start:tf_end],  # bar start times in minutes since epoch
+        gidx=agg_result["gidx"],
+        tf_start=tf_start,
+        tf_end=tf_end,
+    )
+
 
 # -----------------------------------------------------------------------------
 # Regime dataframe (cached)
@@ -420,7 +511,9 @@ def _build_regime_df():
 
     if RegimePredictor is None:
         return None
-    predictor = RegimePredictor()
+    # Use the model copied to Goldmine strategy's models/ folder
+    model_path = HERE / "models" / "reversion_bundle.joblib"
+    predictor = RegimePredictor(model_path=model_path)
     if not predictor.load_model():
         return None
     hist = predictor.predict_history(df15)
@@ -449,6 +542,15 @@ def run_backtest(cfg: dict):
     config.boost = cfg["boost"]
     config.compounding = cfg["compound"]
     config.balance = cfg["balance"]
+    # ATR Floor Filter
+    config.atr_floor = cfg.get("atr_floor", 4.0)
+    config.atr_floor_mode = cfg.get("atr_floor_mode", "dollar")
+    config.atr_floor_percentile = cfg.get("atr_floor_percentile", 20.0)
+    config.atr_floor_lookback = cfg.get("atr_floor_lookback", 200)
+    # ML Exit Model
+    config.ml_enabled = cfg.get("ml_enabled", False)
+    config.ml_threshold = cfg.get("ml_threshold", 0.30)
+    config.ml_max_consecutive_losses = cfg.get("ml_max_losses", 3)
 
     start = pd.Timestamp(cfg["start_date"])
     end = pd.Timestamp(cfg["end_date"]) + pd.Timedelta(days=1)  # exclusive
@@ -500,6 +602,7 @@ def run_backtest(cfg: dict):
 
     st.session_state.gm_backtest_df = T
     st.session_state.gm_backtest_trades = F
+    st.session_state.gm_backtest_signals = S  # Save signals for filter verdicts in Trade Explore
     st.session_state.gm_run_id += 1
     st.success(f"Backtest complete: {len(T)} signals → {len(F)} trades after regime filter")
 
@@ -530,30 +633,148 @@ def equity_curve(fig_df: pd.DataFrame, starting_balance: float):
     return fig
 
 
-def price_chart_with_regime(trades: pd.DataFrame, m1_df: pd.DataFrame | None = None):
-    """Show recent trades on a price chart colored by regime at entry."""
+def _get_m1_bar_at(m1_data: dict, timestamp: pd.Timestamp) -> dict | None:
+    """Get M1 candle data (o, h, l, c) at or nearest to given timestamp."""
+    if m1_data is None:
+        return None
+    tm_arr = m1_data["tm"]  # minutes since epoch
+    target_tm = int(timestamp.value // 60e9)
+    idx = int(np.searchsorted(tm_arr, target_tm))
+    if idx >= len(tm_arr):
+        idx = len(tm_arr) - 1
+    if idx < 0:
+        idx = 0
+    return {
+        "o": float(m1_data["o"][idx]),
+        "h": float(m1_data["h"][idx]),
+        "l": float(m1_data["l"][idx]),
+        "c": float(m1_data["c"][idx]),
+        "tm": int(tm_arr[idx]),
+    }
+
+
+def price_chart_with_regime(trades: pd.DataFrame, m1_data: dict | None = None):
+    """Show recent trades on a price chart with MT5-style arrows at candle low/high and diagonal connectors."""
     if trades.empty:
         return None
-    # Use entry/exit points as scatter over a simple price baseline
+
     fig = go.Figure()
-    for _, t in trades.iterrows():
-        col = "#26a69a" if t.pl > 0 else "#ef5350"
-        sym = "triangle-up" if t.dir == 1 else "triangle-down"
+
+    # If we have M1 data, use it for a baseline price line (close prices)
+    if m1_data is not None and len(m1_data.get("ts", [])) > 0:
+        ts_ms = (pd.to_datetime(m1_data["ts"]).astype("int64") // 1_000_000).to_numpy()
         fig.add_trace(go.Scatter(
-            x=[t.entry, t.exit], y=[t.entry_px, t.entry_px + t.pl / t.oz if t.oz else t.entry_px],
-            mode="lines+markers", line=dict(color=col, width=2),
-            marker=dict(symbol=sym, size=9, color=col),
-            name=f"{t.entry.strftime('%m-%d %H:%M')} {t.regime_at_entry}",
-            hovertemplate=(
-                f"Regime: {t.regime_at_entry}<br>"
-                f"Entry: {t.entry}<br>Exit: {t.exit}<br>"
-                f"P/L: ${t.pl:.2f}<extra></extra>"
-            ),
-            showlegend=False,
+            x=ts_ms, y=m1_data["c"],
+            mode="lines", line=dict(color="#9aa0a6", width=0.8, dash="dot"),
+            name="M1 Close", showlegend=False, hoverinfo="skip",
         ))
-    fig.update_layout(height=420, plot_bgcolor="#1a1d24", paper_bgcolor="#1a1d24",
-                      font=dict(color="#e8eaed"), margin=dict(t=20, b=40, l=40, r=20),
-                      xaxis_title="Time", yaxis_title="Price (proxy)")
+
+    for idx, t in trades.iterrows():
+        is_long = t.dir == 1
+        entry_px = t.entry_px
+        exit_px = t.entry_px + t.pl / t.oz if t.oz else t.entry_px
+        pl_color = "#26a69a" if t.pl >= 0 else "#ef5350"
+
+        # Get M1 candle at entry/exit for precise arrow positioning
+        entry_bar = _get_m1_bar_at(m1_data, t.entry) if m1_data else None
+        exit_bar = _get_m1_bar_at(m1_data, t.exit) if m1_data else None
+
+        # Arrow positions: Buy entry at candle LOW, Sell entry at candle HIGH
+        # Exit arrows: opposite (Buy exit at HIGH, Sell exit at LOW)
+        if entry_bar:
+            entry_arrow_y = entry_bar["l"] if is_long else entry_bar["h"]
+            entry_time_ms = int(entry_bar["tm"]) * 60 * 1000
+        else:
+            entry_arrow_y = entry_px * (0.9995 if is_long else 1.0005)
+            entry_time_ms = int(t.entry.value // 1e6)
+
+        if exit_bar:
+            exit_arrow_y = exit_bar["h"] if is_long else exit_bar["l"]
+            exit_time_ms = int(exit_bar["tm"]) * 60 * 1000
+        else:
+            exit_arrow_y = exit_px * (1.0005 if is_long else 0.9995)
+            exit_time_ms = int(t.exit.value // 1e6)
+
+        # Entry arrow (MT5 style: up for buy, down for sell, with white outline)
+        entry_symbol = "triangle-up" if is_long else "triangle-down"
+        entry_color = "#26a69a" if is_long else "#ef5350"
+        fig.add_trace(go.Scatter(
+            x=[entry_time_ms], y=[entry_arrow_y],
+            mode="markers",
+            marker=dict(symbol=entry_symbol, size=12, color=entry_color,
+                       line=dict(width=1.5, color="white")),
+            name=f"Entry #{idx}",
+            showlegend=False,
+            hovertemplate=(
+                f"Position ID: {idx}<br>"
+                f"Symbol: XAUUSDm<br>"
+                f"Type: {'Buy' if is_long else 'Sell'}<br>"
+                f"Volume: {t.lot:.2f} lots<br>"
+                f"Open Time: {t.entry.strftime('%Y-%m-%d %H:%M:%S')}<br>"
+                f"Open Price: {entry_px:.5f}<br>"
+                f"Arrow at: {entry_arrow_y:.5f} (candle {'low' if is_long else 'high'})<br>"
+                f"Regime: {t.get('regime_at_entry', 'N/A')}<extra></extra>"
+            ),
+        ))
+
+        # Exit arrow (opposite direction)
+        exit_symbol = "triangle-down" if is_long else "triangle-up"
+        exit_color = "#ef5350" if is_long else "#26a69a"
+        fig.add_trace(go.Scatter(
+            x=[exit_time_ms], y=[exit_arrow_y],
+            mode="markers",
+            marker=dict(symbol=exit_symbol, size=12, color=exit_color,
+                       line=dict(width=1.5, color="white")),
+            name=f"Exit #{idx}",
+            showlegend=False,
+            hovertemplate=(
+                f"Position ID: {idx}<br>"
+                f"Symbol: XAUUSDm<br>"
+                f"Type: {'Sell' if is_long else 'Buy'} (close)<br>"
+                f"Volume: {t.lot:.2f} lots<br>"
+                f"Close Time: {t.exit.strftime('%Y-%m-%d %H:%M:%S')}<br>"
+                f"Close Price: {exit_px:.5f}<br>"
+                f"Arrow at: {exit_arrow_y:.5f} (candle {'high' if is_long else 'low'})<br>"
+                f"P/L: ${t.pl:+.2f}<br>"
+                f"MAE: ${t.get('mae', 0):.2f}<br>"
+                f"MFE: ${t.get('mfe', 0):.2f}<br>"
+                f"Duration: {int(t.get('dur_min', 0))} min<br>"
+                f"Regime: {t.get('regime_at_entry', 'N/A')}<extra></extra>"
+            ),
+        ))
+
+        # Diagonal dotted line connecting entry to exit (trade link)
+        fig.add_trace(go.Scatter(
+            x=[entry_time_ms, exit_time_ms], y=[entry_arrow_y, exit_arrow_y],
+            mode="lines",
+            line=dict(color="#2a78d6", width=1.5, dash="dot"),
+            name=f"Trade #{idx} Link",
+            showlegend=False,
+            hoverinfo="skip",
+        ))
+
+        # Price labels at entry and exit
+        fig.add_annotation(
+            x=entry_time_ms, y=entry_px,
+            text=f"  {entry_px:.5f}", showarrow=False,
+            font=dict(color=entry_color, size=10, family="monospace"),
+            xanchor="left", yanchor="middle",
+            bgcolor="rgba(26,29,36,0.85)", bordercolor=entry_color, borderwidth=1,
+        )
+        fig.add_annotation(
+            x=exit_time_ms, y=exit_px,
+            text=f"  {exit_px:.5f} (${t.pl:+.2f})", showarrow=False,
+            font=dict(color=pl_color, size=10, family="monospace"),
+            xanchor="left", yanchor="middle",
+            bgcolor="rgba(26,29,36,0.85)", bordercolor=pl_color, borderwidth=1,
+        )
+
+    fig.update_layout(
+        height=420, plot_bgcolor="#1a1d24", paper_bgcolor="#1a1d24",
+        font=dict(color="#e8eaed"), margin=dict(t=20, b=40, l=40, r=20),
+        xaxis_title="Time", yaxis_title="Price",
+        hovermode="x unified",
+    )
     return fig
 
 
@@ -602,9 +823,9 @@ def regime_correlation_charts(trades: pd.DataFrame, filtered: pd.DataFrame):
 # -----------------------------------------------------------------------------
 # Tabs
 # -----------------------------------------------------------------------------
-tab_overview, tab_backtest, tab_regime, tab_chart, tab_live, tab_settings = st.tabs([
+tab_overview, tab_backtest, tab_regime, tab_chart, tab_explore, tab_live, tab_settings = st.tabs([
     "📊 Overview", "🧪 Backtest", "📈 Regime Analysis", "📉 Chart Analysis",
-    "🔴 Live Trading", "🛠 Settings",
+    "🔍 Trade Explore", "🔴 Live Trading", "🛠 Settings",
 ])
 
 # =============================================================================
@@ -780,7 +1001,7 @@ with tab_regime:
 # =============================================================================
 with tab_chart:
     st.markdown('<div class="tab-header"><h2>📉 Chart Analysis</h2>'
-                '<p>Price action with regime background shading and trade entry/exit markers.</p></div>',
+                '<p>Price action with regime background shading and MT5-style trade entry/exit arrows.</p></div>',
                 unsafe_allow_html=True)
 
     T = st.session_state.gm_backtest_trades
@@ -789,7 +1010,11 @@ with tab_chart:
     else:
         n = st.slider("Last N trades to show", 10, min(200, len(T)), min(50, len(T)))
         recent = T.tail(n)
-        fig_chart = price_chart_with_regime(recent)
+
+        # Load M1 data for precise arrow positioning at candle low/high
+        m1_data = _load_m1_data(cfg)
+
+        fig_chart = price_chart_with_regime(recent, m1_data)
         if fig_chart:
             st.plotly_chart(fig_chart, use_container_width=True)
 
@@ -811,7 +1036,372 @@ with tab_chart:
         st.plotly_chart(fig_dur, use_container_width=True)
 
 # =============================================================================
-# TAB 5: LIVE TRADING
+# TAB 5: TRADE EXPLORE
+# =============================================================================
+with tab_explore:
+    st.markdown('<div class="tab-header"><h2>🔍 Trade Explore</h2>'
+                '<p>Inspect individual trades bar-by-bar with configurable lookback/lookforward and multi-timeframe views.</p></div>',
+                unsafe_allow_html=True)
+
+    F = st.session_state.gm_backtest_trades
+    if F is None or F.empty:
+        st.info("Run a backtest first to populate trade exploration.")
+    else:
+        # Load M1 data
+        m1_data = _load_m1_data(cfg)
+
+        if m1_data is None:
+            st.error("Failed to load M1 data. Check MT5 connection and cache.")
+        else:
+            # Trade selector
+            trade_options = []
+            for idx, row in F.iterrows():
+                dir_str = "LONG" if row["dir"] == 1 else "SHORT"
+                regime = row.get("regime_at_entry", "N/A")
+                pl_str = f"${row['pl']:+.2f}"
+                label = f"Trade #{idx} | {row['entry'].strftime('%Y-%m-%d %H:%M')} | {dir_str} | {regime} | {pl_str}"
+                trade_options.append((label, idx))
+
+            selected_label, selected_idx = st.selectbox(
+                "Select Trade",
+                options=trade_options,
+                format_func=lambda x: x[0],
+                index=len(trade_options) - 1,  # default to most recent
+            )
+
+            trade = F.loc[selected_idx]
+
+            # Timeframe controls
+            col_tf1, col_tf2, col_tf3, col_tf4 = st.columns(4)
+            with col_tf1:
+                base_tf = st.selectbox(
+                    "Base Timeframe",
+                    options=[1, 3, 5, 15, 60],
+                    format_func=lambda x: f"M{x}" if x < 60 else "H1",
+                    index=0,  # M1 default
+                )
+            with col_tf2:
+                lookback = st.number_input("Lookback bars", 10, 200, 30, 5)
+            with col_tf3:
+                lookforward = st.number_input("Lookforward bars", 10, 200, 30, 5)
+            with col_tf4:
+                context_tf = st.selectbox(
+                    "Context Timeframe (overlay)",
+                    options=[None, 3, 5, 15, 60],
+                    format_func=lambda x: "None" if x is None else (f"M{x}" if x < 60 else "H1"),
+                    index=0,
+                )
+
+            # Find M1 indices for entry and exit
+            entry_tm = int(trade["entry"].value // 60e9)  # minutes since epoch
+            exit_tm = int(trade["exit"].value // 60e9)
+
+            # Find M1 bar indices
+            tm_arr = m1_data["tm"]
+            entry_idx = int(np.searchsorted(tm_arr, entry_tm))
+            exit_idx = int(np.searchsorted(tm_arr, exit_tm))
+
+            # Calculate window in M1 bars
+            m1_per_base = base_tf
+            start_idx = max(0, entry_idx - lookback * m1_per_base)
+            end_idx = min(len(tm_arr), exit_idx + lookforward * m1_per_base + 1)
+
+            # Aggregate base timeframe
+            with st.spinner(f"Aggregating {base_tf}min bars..."):
+                base_agg = _aggregate_tf(m1_data, base_tf, start_idx, end_idx)
+
+            if base_agg is None or len(base_agg["O"]) == 0:
+                st.error("No data in selected window.")
+            else:
+                # Convert T0 (minutes since epoch) to numeric timestamps (ms since epoch)
+                # Plotly 5.24.1 with pandas 2.3.3: use numeric to avoid Timestamp/datetime arithmetic issues in internal _mean
+                base_times_ms = (pd.to_datetime(base_agg["T0"], unit="m").astype("int64") // 1_000_000).to_numpy()
+
+                # Determine which base bar contains entry/exit
+                base_gidx = base_agg["gidx"]
+                entry_base_idx = int(base_gidx[entry_idx]) - base_agg["tf_start"] if entry_idx < len(base_gidx) else 0
+                exit_base_idx = int(base_gidx[exit_idx]) - base_agg["tf_start"] if exit_idx < len(base_gidx) else len(base_agg["O"]) - 1
+                entry_base_idx = max(0, min(entry_base_idx, len(base_agg["O"]) - 1))
+                exit_base_idx = max(0, min(exit_base_idx, len(base_agg["O"]) - 1))
+
+                # Build main candlestick chart
+                fig = go.Figure()
+
+                # Base timeframe candles
+                colors = np.where(base_agg["C"] >= base_agg["O"], "#26a69a", "#ef5350")
+                fig.add_trace(go.Candlestick(
+                    x=base_times_ms,
+                    open=base_agg["O"],
+                    high=base_agg["H"],
+                    low=base_agg["L"],
+                    close=base_agg["C"],
+                    name=f"{'M' if base_tf < 60 else 'H'}{base_tf if base_tf < 60 else 1}",
+                    increasing_line_color="#26a69a",
+                    decreasing_line_color="#ef5350",
+                    increasing_fillcolor="#26a69a",
+                    decreasing_fillcolor="#ef5350",
+                    whiskerwidth=0.8,
+                ))
+
+                # MT5-style order visualization (using M1 candle low/high for precise arrow positioning)
+                is_long = trade["dir"] == 1
+                entry_px = trade["entry_px"]
+                exit_px = trade["entry_px"] + trade["pl"] / trade["oz"] if trade["oz"] else trade["entry_px"]
+
+                # Get exact M1 candle at entry/exit times for MT5-style arrow positioning
+                entry_bar = _get_m1_bar_at(m1_data, trade["entry"]) if m1_data else None
+                exit_bar = _get_m1_bar_at(m1_data, trade["exit"]) if m1_data else None
+
+                # Arrow positions: Buy entry at candle LOW, Sell entry at candle HIGH
+                # Exit: Buy exit at HIGH, Sell exit at LOW (opposite of entry)
+                if entry_bar:
+                    entry_arrow_y = entry_bar["l"] if is_long else entry_bar["h"]
+                    entry_time_ms = int(entry_bar["tm"]) * 60 * 1000
+                else:
+                    entry_time_ms = base_times_ms[entry_base_idx] if 0 <= entry_base_idx < len(base_times_ms) else None
+                    entry_arrow_y = entry_px * (0.9995 if is_long else 1.0005)
+
+                if exit_bar:
+                    exit_arrow_y = exit_bar["h"] if is_long else exit_bar["l"]
+                    exit_time_ms = int(exit_bar["tm"]) * 60 * 1000
+                else:
+                    exit_time_ms = base_times_ms[exit_base_idx] if 0 <= exit_base_idx < len(base_times_ms) else None
+                    exit_arrow_y = exit_px * (1.0005 if is_long else 0.9995)
+
+                # Dotted diagonal line connecting entry arrow to exit arrow (trade link)
+                if entry_time_ms is not None and exit_time_ms is not None:
+                    fig.add_trace(go.Scatter(
+                        x=[entry_time_ms, exit_time_ms],
+                        y=[entry_arrow_y, exit_arrow_y],
+                        mode="lines",
+                        line=dict(color="#2a78d6", width=1.5, dash="dot"),
+                        name="Trade Link",
+                        showlegend=False,
+                        hoverinfo="skip",
+                    ))
+
+                # Entry arrow marker (MT5 style: up arrow for long at candle low, down for short at candle high)
+                if entry_time_ms is not None:
+                    arrow_symbol = "triangle-up" if is_long else "triangle-down"
+                    arrow_color = "#26a69a" if is_long else "#ef5350"
+                    fig.add_trace(go.Scatter(
+                        x=[entry_time_ms],
+                        y=[entry_arrow_y],
+                        mode="markers",
+                        marker=dict(symbol=arrow_symbol, size=14, color=arrow_color, line=dict(width=1.5, color="white")),
+                        name="Entry",
+                        showlegend=False,
+                        hovertemplate=(
+                            f"Position ID: {selected_idx}<br>"
+                            f"Symbol: XAUUSDm<br>"
+                            f"Type: {'Buy' if is_long else 'Sell'}<br>"
+                            f"Volume: {trade['lot']:.2f} lots<br>"
+                            f"Open Time: {trade['entry'].strftime('%Y-%m-%d %H:%M:%S')}<br>"
+                            f"Open Price: {entry_px:.5f}<br>"
+                            f"Arrow at: {entry_arrow_y:.5f} (candle {'low' if is_long else 'high'})<br>"
+                            f"Regime: {trade.get('regime_at_entry', 'N/A')}<extra></extra>"
+                        ),
+                    ))
+                    # Entry price label
+                    fig.add_annotation(
+                        x=entry_time_ms,
+                        y=entry_px,
+                        text=f"  {entry_px:.5f}",
+                        showarrow=False,
+                        font=dict(color=arrow_color, size=11, family="monospace"),
+                        xanchor="left",
+                        yanchor="middle",
+                        bgcolor="rgba(26,29,36,0.8)",
+                        bordercolor=arrow_color,
+                        borderwidth=1,
+                    )
+
+                # Exit arrow marker (MT5 style: down arrow for long exit at candle high, up for short exit at candle low)
+                if exit_time_ms is not None:
+                    arrow_symbol = "triangle-down" if is_long else "triangle-up"
+                    arrow_color = "#ef5350" if is_long else "#26a69a"
+                    fig.add_trace(go.Scatter(
+                        x=[exit_time_ms],
+                        y=[exit_arrow_y],
+                        mode="markers",
+                        marker=dict(symbol=arrow_symbol, size=14, color=arrow_color, line=dict(width=1.5, color="white")),
+                        name="Exit",
+                        showlegend=False,
+                        hovertemplate=(
+                            f"Position ID: {selected_idx}<br>"
+                            f"Symbol: XAUUSDm<br>"
+                            f"Type: {'Sell' if is_long else 'Buy'} (close)<br>"
+                            f"Volume: {trade['lot']:.2f} lots<br>"
+                            f"Close Time: {trade['exit'].strftime('%Y-%m-%d %H:%M:%S')}<br>"
+                            f"Close Price: {exit_px:.5f}<br>"
+                            f"Arrow at: {exit_arrow_y:.5f} (candle {'high' if is_long else 'low'})<br>"
+                            f"P/L: ${trade['pl']:+.2f}<br>"
+                            f"MAE: ${trade.get('mae', 0):.2f}<br>"
+                            f"MFE: ${trade.get('mfe', 0):.2f}<br>"
+                            f"Duration: {int(trade.get('dur_min', 0))} min<br>"
+                            f"Regime: {trade.get('regime_at_entry', 'N/A')}<extra></extra>"
+                        ),
+                    ))
+                    # Exit price label with P/L
+                    pl_color = "#26a69a" if trade["pl"] >= 0 else "#ef5350"
+                    fig.add_annotation(
+                        x=exit_time_ms,
+                        y=exit_px,
+                        text=f"  {exit_px:.5f}  (${trade['pl']:+.2f})",
+                        showarrow=False,
+                        font=dict(color=pl_color, size=11, family="monospace"),
+                        xanchor="left",
+                        yanchor="middle",
+                        bgcolor="rgba(26,29,36,0.8)",
+                        bordercolor=pl_color,
+                        borderwidth=1,
+                    )
+
+                # Vertical dashed lines at entry/exit times (subtle)
+                if entry_time_ms is not None:
+                    fig.add_vline(
+                        x=entry_time_ms,
+                        line=dict(color=("#26a69a" if is_long else "#ef5350"), width=1, dash="dash"),
+                        opacity=0.4,
+                    )
+                if exit_time_ms is not None:
+                    fig.add_vline(
+                        x=exit_time_ms,
+                        line=dict(color="#9aa0a6", width=1, dash="dash"),
+                        opacity=0.4,
+                    )
+
+                # Context timeframe overlay
+                if context_tf is not None:
+                    with st.spinner(f"Loading {context_tf}min context..."):
+                        ctx_agg = _aggregate_tf(m1_data, context_tf, start_idx, end_idx)
+
+                    if ctx_agg is not None and len(ctx_agg["O"]) > 0:
+                        ctx_times_ms = (pd.to_datetime(ctx_agg["T0"], unit="m").astype("int64") // 1_000_000).to_numpy()
+                        # Add context close line on secondary y-axis
+                        fig.add_trace(go.Scatter(
+                            x=ctx_times_ms,
+                            y=ctx_agg["C"],
+                            mode="lines",
+                            line=dict(color="#f5a623", width=1.5, dash="dot"),
+                            name=f"{'M' if context_tf < 60 else 'H'}{context_tf if context_tf < 60 else 1} Close",
+                            yaxis="y2",
+                            opacity=0.7,
+                        ))
+                        # Update layout for secondary y-axis
+                        fig.update_layout(
+                            yaxis2=dict(
+                                overlaying="y",
+                                side="right",
+                                showgrid=False,
+                                title=f"{'M' if context_tf < 60 else 'H'}{context_tf if context_tf < 60 else 1} Close",
+                                color="#f5a623",
+                            )
+                        )
+
+                # Regime background shading if available
+                if regime_df is not None and not regime_df.empty:
+                    # Add regime-colored rectangles for each base bar
+                    # Use numeric timestamps with ms offset for half timeframe
+                    half_tf_ms = int(base_tf * 60 * 1000 / 2)  # half timeframe in milliseconds
+                    for i, t_ms in enumerate(base_times_ms):
+                        # Convert numeric timestamp to pd.Timestamp for regime lookup
+                        t_pd = pd.Timestamp(t_ms, unit="ms")
+                        r, _ = _regime_at(t_pd, regime_df)
+                        color = {"UPTREND": "rgba(42,120,214,0.08)", "DOWNTREND": "rgba(227,73,72,0.08)", "RANGE": "rgba(195,194,183,0.08)"}.get(r, "rgba(154,160,166,0.08)")
+                        fig.add_vrect(
+                            x0=t_ms - half_tf_ms,
+                            x1=t_ms + half_tf_ms,
+                            fillcolor=color,
+                            layer="below",
+                            line_width=0,
+                        )
+
+                fig.update_layout(
+                    height=600,
+                    plot_bgcolor="#1a1d24",
+                    paper_bgcolor="#1a1d24",
+                    font=dict(color="#e8eaed"),
+                    margin=dict(t=40, b=40, l=60, r=60),
+                    xaxis_title="Time",
+                    yaxis_title="Price",
+                    xaxis_rangeslider_visible=False,
+                    hovermode="x unified",
+                    showlegend=True,
+                )
+
+                st.plotly_chart(fig, use_container_width=True)
+
+                # Trade Info Panel
+                st.markdown("### Trade Details")
+                col_info1, col_info2 = st.columns(2)
+
+                with col_info1:
+                    st.markdown(f'<div class="metric-card"><div class="label">Entry Time</div>'
+                                f'<div class="value">{trade["entry"].strftime("%Y-%m-%d %H:%M")}</div></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="metric-card"><div class="label">Exit Time</div>'
+                                f'<div class="value">{trade["exit"].strftime("%Y-%m-%d %H:%M")}</div></div>', unsafe_allow_html=True)
+                    dir_str = "LONG" if trade["dir"] == 1 else "SHORT"
+                    st.markdown(f'<div class="metric-card"><div class="label">Direction</div>'
+                                f'<div class="value">{dir_str}</div></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="metric-card"><div class="label">Lot / Oz</div>'
+                                f'<div class="value">{trade["lot"]:.2f} / {trade["oz"]:.1f}</div></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="metric-card"><div class="label">Entry Price</div>'
+                                f'<div class="value">{trade["entry_px"]:.5f}</div></div>', unsafe_allow_html=True)
+                    exit_px = trade["entry_px"] + trade["pl"] / trade["oz"] if trade["oz"] else trade["entry_px"]
+                    st.markdown(f'<div class="metric-card"><div class="label">Exit Price</div>'
+                                f'<div class="value">{exit_px:.5f}</div></div>', unsafe_allow_html=True)
+
+                with col_info2:
+                    pl_color = "pos" if trade["pl"] >= 0 else "neg"
+                    pl_val = f"${trade['pl']:+.2f}"
+                    st.markdown(f'<div class="metric-card"><div class="label">P/L</div>'
+                                f'<div class="value">{pl_val}</div>'
+                                f'<div class="delta {pl_color}">{pl_val}</div></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="metric-card"><div class="label">MAE</div>'
+                                f'<div class="value">${trade["mae"]:.2f}</div></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="metric-card"><div class="label">MFE</div>'
+                                f'<div class="value">${trade["mfe"]:.2f}</div></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="metric-card"><div class="label">Duration</div>'
+                                f'<div class="value">{int(trade["dur_min"])} min</div></div>', unsafe_allow_html=True)
+                    regime = trade.get("regime_at_entry", "N/A")
+                    badge_cls = {"UPTREND": "regime-uptrend", "DOWNTREND": "regime-downtrend", "RANGE": "regime-range"}.get(regime, "")
+                    st.markdown(f'<div class="metric-card"><div class="label">Regime</div>'
+                                f'<div class="value"><span class="regime-badge {badge_cls}">{regime}</span></div></div>', unsafe_allow_html=True)
+                    boost_str = "YES" if trade.get("boost", False) else "NO"
+                    st.markdown(f'<div class="metric-card"><div class="label">Boost</div>'
+                                f'<div class="value">{boost_str}</div></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="metric-card"><div class="label">Exit Reason</div>'
+                                f'<div class="value">{trade.get("reason", "N/A")}</div></div>', unsafe_allow_html=True)
+
+                # Filter verdicts (if signals DataFrame available in session state)
+                if "gm_backtest_signals" in st.session_state and st.session_state.gm_backtest_signals is not None:
+                    S = st.session_state.gm_backtest_signals
+                    # Find the signal for this trade (match by entry time)
+                    trade_tm = int(trade["entry"].value // 60e9)
+                    sig_row = S[S["tm"] == trade_tm]
+                    if not sig_row.empty:
+                        sig = sig_row.iloc[0]
+                        st.markdown("### Filter Verdicts")
+                        filter_cols = st.columns(6)
+                        filters = [
+                            ("ATR Regime", sig.get("f_atr", False)),
+                            ("RSI Extreme", sig.get("f_xb", False)),
+                            ("Trend", sig.get("f_tr", False)),
+                            ("EMA Gate", sig.get("f_ema", False)),
+                            ("POC Bias", sig.get("f_poc", False)),
+                            ("ATR Floor", sig.get("f_atr_floor", False)),
+                        ]
+                        for i, (name, passed) in enumerate(filters):
+                            with filter_cols[i]:
+                                color = "#26a69a" if passed else "#ef5350"
+                                icon = "✅" if passed else "❌"
+                                st.markdown(f'<div class="metric-card" style="text-align:center;">'
+                                            f'<div class="label">{name}</div>'
+                                            f'<div class="value" style="color:{color};">{icon}</div></div>', unsafe_allow_html=True)
+
+# =============================================================================
+# TAB 6: LIVE TRADING
 # =============================================================================
 with tab_live:
     st.markdown('<div class="tab-header"><h2>🔴 Live Trading</h2>'
@@ -842,6 +1432,15 @@ with tab_live:
                     cfg_live.max_trade_hours = cfg["max_hours"]
                     cfg_live.boost = cfg["boost"]
                     cfg_live.compounding = cfg["compound"]
+                    # ATR Floor Filter
+                    cfg_live.atr_floor = cfg.get("atr_floor", 4.0)
+                    cfg_live.atr_floor_mode = cfg.get("atr_floor_mode", "dollar")
+                    cfg_live.atr_floor_percentile = cfg.get("atr_floor_percentile", 20.0)
+                    cfg_live.atr_floor_lookback = cfg.get("atr_floor_lookback", 200)
+                    # ML Exit Model
+                    cfg_live.ml_enabled = cfg.get("ml_enabled", False)
+                    cfg_live.ml_threshold = cfg.get("ml_threshold", 0.30)
+                    cfg_live.ml_max_consecutive_losses = cfg.get("ml_max_losses", 3)
                     # terminal already connected via session state; keep using it
                     bot = gm.Bot(cfg_live, dry_run=dry_run)
                     while st.session_state.gm_live_running:
@@ -916,6 +1515,18 @@ with tab_settings:
     - **RANGE regime** → ⛔ skip new entries (preserves the edge)
 
     Backtest result (2025-01-01 → 2026-10-30): skipping RANGE keeps **94% of net profit** on **60% of trades**, raising win rate from 77.4% → 80.4% and avg/trade from $22.45 → $34.95.
+    """)
+
+    st.markdown("### Default Filter Configuration")
+    st.markdown("""
+    **Active by default (research-validated):**
+    - **ATR Floor: $4/oz (dollar mode)** — blocks quiet-market signals (2023 regime), keeps 2024-2026 volatile markets
+    - **ML Exit Model: Disabled** — not statistically significant on holdout (p=0.97)
+
+    **Optional / toggleable:**
+    - **ML Exit Model** — enable with `--ml-enabled` (threshold 0.30, circuit breaker 3 losses/day)
+    - **ATR Floor modes** — dollar (default), natr (% of price), adaptive (rolling percentile)
+    - **ML Regime Filter (sidebar)** — skip RANGE regime trades (UPTREND/DOWNTREND only)
     """)
 
     st.markdown("### Strategy Parameters (applied to backtest & live)")

@@ -116,11 +116,16 @@ class Config:
     state_file: str = "GMStandalone_state.json"
     log_file: str = "goldmine_standalone.log"
     cache_file: str = "GMStandalone_M1_{symbol}.npz"
-    # ML Exit Model
+    # ML Exit Model (optional filter)
     ml_model: str = "deployment/exit_model.onnx"
     ml_threshold: float = 0.30
-    ml_enabled: bool = True
+    ml_enabled: bool = False  # disabled by default, enable with --ml-enabled
     ml_max_consecutive_losses: int = 3  # circuit breaker: disable ML for day after N losing early exits
+    # ATR Floor Filter (M15 ATR14) - $4 floor enabled by default per research
+    atr_floor: float = 4.0              # $/oz floor (0 = disabled); natr mode: % of price; adaptive: rolling percentile
+    atr_floor_mode: str = "dollar"      # "dollar", "natr", or "adaptive"
+    atr_floor_percentile: float = 20.0  # for adaptive mode: percentile of recent M15 ATR
+    atr_floor_lookback: int = 200       # for adaptive mode: lookback bars on M15
 
 
 def path_of(f):
@@ -487,6 +492,12 @@ def indicators(d, P):
     ratio = np.where(k15 >= ap + aa + 6, ATR0 / avg, np.nan)
     elev = ratio > P["atr_thr"]
     persist = (tm - _regime_changed(elev, tm)).astype(float)
+
+    # M15 ATR14 series aligned to M1 bars (for adaptive floor fallback)
+    m15_atr14 = np.full(n, np.nan)
+    m15_atr14[:] = ATRc[k15]
+    # M15 ATR14 series at M15 bar level (for adaptive floor primary)
+    m15_atr14_m15 = ATRc.copy()
     # H1 EMA with the forming bar
     Ch = h1["C"]; a = 2 / (P["ema_period"] + 1); E = np.empty(len(Ch)); E[0] = Ch[0]
     for j in range(1, len(Ch)): E[j] = E[j - 1] + a * (Ch[j] - E[j - 1])
@@ -497,7 +508,7 @@ def indicators(d, P):
                             P["poc_bars"], P["poc_bins"], P["poc_every"])
     newm3 = np.r_[True, k3[1:] != k3[:-1]]
     return dict(m3=m3, m5=m5, m15=m15, h1=h1, r5=r5, rsi0=rsi0, rsi1=rsi1, ratio=ratio, elev=elev, persist=persist,
-                ema0=ema0, poc=poc, bias=bias, newm3=newm3, atr0=ATR0)
+                ema0=ema0, poc=poc, bias=bias, newm3=newm3, atr0=ATR0, m15_atr14=m15_atr14, m15_atr14_m15=m15_atr14_m15)
 
 
 def trend(bars, i, o, swing=5, nb=50):
@@ -540,15 +551,56 @@ def signals(d, I, P, cfg, start=0):
         f_tr = (t3 >= 0) if sig == 1 else (t3 <= 0)
         f_ema = (o[i] > I["ema0"][i]) if rev == 1 else (o[i] < I["ema0"][i])
         f_poc = I["bias"][i] == rev
+
+        # ATR Floor Filter (M15 ATR14 at signal time)
+        f_atr_floor = True
+        if cfg.atr_floor > 0 or cfg.atr_floor_mode == "adaptive":
+            atr14 = I["atr0"][i]  # M15 ATR14 at this minute (completed bars)
+            if np.isnan(atr14):
+                f_atr_floor = False
+            elif cfg.atr_floor_mode == "dollar":
+                f_atr_floor = atr14 >= cfg.atr_floor
+            elif cfg.atr_floor_mode == "natr":
+                # NATR = ATR14 / close * 100 (percentage)
+                natr = atr14 / o[i] * 100.0
+                f_atr_floor = natr >= cfg.atr_floor
+            elif cfg.atr_floor_mode == "adaptive":
+                # Adaptive: compute rolling percentile of M15 ATR14 from M15-level series
+                k15 = I["m15"]["gidx"][i]  # M15 bar index at this M1 minute
+                lookback_m15 = cfg.atr_floor_lookback  # lookback in M15 bars
+                percentile = cfg.atr_floor_percentile / 100.0
+
+                # Get M15-level ATR14 series (ATRc from indicators)
+                atr14_m15 = I.get("m15_atr14_m15", None)
+                if atr14_m15 is not None:
+                    # Use M15-level series directly
+                    start_k15 = max(0, k15 - lookback_m15)
+                    recent_atr = atr14_m15[start_k15:k15]
+                    recent_atr = recent_atr[~np.isnan(recent_atr)]
+                else:
+                    # Fallback: use M1-aligned series with M1 lookback
+                    lookback_m1 = lookback_m15 * 15
+                    start_idx = max(0, i - lookback_m1)
+                    recent_atr = I["m15_atr14"][start_idx:i]
+                    recent_atr = recent_atr[~np.isnan(recent_atr)]
+
+                if len(recent_atr) >= 50:  # Need enough samples
+                    threshold = np.percentile(recent_atr, percentile * 100)
+                    f_atr_floor = atr14 >= threshold
+                else:
+                    f_atr_floor = True  # Not enough history, allow trade
+            else:
+                f_atr_floor = False
+
         dow = int(pd.Timestamp(d["ts"][i]).dayofweek + 1) % 7            # MQL: 0 = Sunday
         rows.append(dict(i=i, tm=tm[i], sig=sig, dir=rev, rsi=I["rsi0"][i], xbars=xb, atr_ratio=I["ratio"][i],
                          elev=bool(I["elev"][i]), persist=I["persist"][i], t3=t3, t5=t5, f_atr=f_atr, f_xb=f_xb,
-                         f_tr=f_tr, f_ema=f_ema, f_poc=f_poc, dow=dow,
+                         f_tr=f_tr, f_ema=f_ema, f_poc=f_poc, f_atr_floor=f_atr_floor, dow=dow,
                          boost=boost_ok(I["persist"][i], dow, xb, cfg)))
     if not rows:
         return pd.DataFrame()
     S = pd.DataFrame(rows)
-    S["ok"] = S.f_atr & S.f_xb & S.f_tr & S.f_ema & S.f_poc
+    S["ok"] = S.f_atr & S.f_xb & S.f_tr & S.f_ema & S.f_poc & S.f_atr_floor
     S["ts"] = pd.to_datetime(S.tm, unit="m")
     return S
 
@@ -1411,6 +1463,43 @@ class Bot:
             log.info("reverse %s blocked by H1 EMA gate", SIDE[direction]); return
         if self.poc_bias != direction:
             log.info("reverse %s blocked by POC filter", SIDE[direction]); return
+
+        # ATR Floor Filter (M15 ATR14 at signal time)
+        if c.atr_floor > 0 or c.atr_floor_mode == "adaptive":
+            m15 = self.rates(15, max(c.atr_period + 2, c.atr_floor_lookback + 14))
+            Cp = np.r_[m15["close"][0], m15["close"][:-1]]
+            TR = np.maximum(m15["high"], Cp) - np.minimum(m15["low"], Cp)
+            atr14 = TR[-14:].mean() if len(TR) >= 14 else np.nan
+            if np.isnan(atr14):
+                log.info("signal %s blocked by ATR floor (M15 ATR14 unavailable)", SIDE[sig]); return
+
+            if c.atr_floor_mode == "dollar":
+                if atr14 < c.atr_floor:
+                    log.info("signal %s blocked by ATR floor (M15 ATR14=%.2f < $%.2f)", SIDE[sig], atr14, c.atr_floor); return
+            elif c.atr_floor_mode == "natr":
+                natr = atr14 / tick.bid * 100.0
+                if natr < c.atr_floor:
+                    log.info("signal %s blocked by ATR floor (M15 NATR=%.3f%% < %.3f%%)", SIDE[sig], natr, c.atr_floor); return
+            elif c.atr_floor_mode == "adaptive":
+                # Adaptive: compute rolling percentile from recent M15 ATR14 values
+                lookback = min(c.atr_floor_lookback, len(TR) - 14)
+                percentile = c.atr_floor_percentile / 100.0
+
+                if len(TR) >= lookback + 14:
+                    # Compute ATR14 for each of the recent M15 bars
+                    recent_atr = []
+                    for j in range(len(TR) - lookback - 14, len(TR) - 14):
+                        recent_atr.append(TR[j:j+14].mean())
+                    recent_atr = np.array(recent_atr)
+
+                    threshold = np.percentile(recent_atr, percentile * 100)
+                    if atr14 < threshold:
+                        log.info("signal %s blocked by adaptive ATR floor (M15 ATR14=%.2f < P%.0f=%.2f)",
+                                 SIDE[sig], atr14, c.atr_floor_percentile, threshold); return
+                else:
+                    log.info("signal %s: adaptive ATR floor skipped (insufficient history: %d bars)",
+                             SIDE[sig], len(TR))
+
         dow_mql = (srv(now).weekday() + 1) % 7
         acc = mt5.account_info()
         boost = boost_ok(persist, dow_mql, xb, c)
@@ -1612,13 +1701,18 @@ def main():
     common.add_argument("--compound", action="store_true", help="size from the day-start balance (0.10 lot / $1,000), boost off")
     common.add_argument("--no-boost", action="store_true", help="turn the EA's x2 boost off")
     common.add_argument("--magic", type=int)
+    # ATR Floor Filter args (default $4 floor per research)
+    common.add_argument("--atr-floor", type=float, default=4.0, help="ATR floor on M15 ATR14 (0=disabled); dollar mode: $/oz, natr mode: %% of price")
+    common.add_argument("--atr-floor-mode", choices=["dollar", "natr", "adaptive"], default="dollar", help="ATR floor mode: dollar ($/oz), natr (%% of price), or adaptive (rolling percentile)")
+    common.add_argument("--atr-floor-percentile", type=float, default=20.0, help="Adaptive mode: percentile of recent M15 ATR (e.g., 20 = 20th percentile)")
+    common.add_argument("--atr-floor-lookback", type=int, default=200, help="Adaptive mode: lookback bars on M15 for percentile calculation")
     lv = sub.add_parser("live", parents=[common], help="trade through the terminal")
     lv.add_argument("--dry-run", action="store_true", help="log signals and decisions, never send orders")
     lv.add_argument("--allow-live", action="store_true", help="permit trading on a real (non-demo) account")
-    # ML Exit Model args
+    # ML Exit Model args (disabled by default)
+    lv.add_argument("--ml-enabled", action="store_true", help="enable ML exit model (default: disabled)")
     lv.add_argument("--ml-model", help="path to ONNX model (default: deployment/exit_model.onnx)")
     lv.add_argument("--ml-threshold", type=float, help="ML early exit threshold (default: 0.30)")
-    lv.add_argument("--no-ml", action="store_true", help="disable ML exit model")
     lv.add_argument("--ml-max-losses", type=int, help="circuit breaker: max consecutive ML early-exit losses per day (default: 3)")
     bt = sub.add_parser("backtest", parents=[common], help="backtest on M1 history pulled from the terminal")
     bt.add_argument("--from", dest="start", help="first trading day, e.g. 2025-01-01 (default: all history)")
@@ -1630,10 +1724,10 @@ def main():
     bt.add_argument("--refresh", action="store_true", help="throw the cache away and download again")
     bt.add_argument("--csv", help="use an MT5 'Export bars' M1 file instead of the terminal")
     bt.add_argument("--out", default="GMStandalone_backtest_trades.csv")
-    # ML Exit Model args
+    # ML Exit Model args (disabled by default)
+    bt.add_argument("--ml-enabled", action="store_true", help="enable ML exit model (default: disabled)")
     bt.add_argument("--ml-model", help="path to ONNX model (default: deployment/exit_model.onnx)")
     bt.add_argument("--ml-threshold", type=float, help="ML early exit threshold (default: 0.30)")
-    bt.add_argument("--no-ml", action="store_true", help="disable ML exit model")
     bt.add_argument("--ml-max-losses", type=int, help="circuit breaker: max consecutive ML early-exit losses per day (default: 3)")
     ft = sub.add_parser("fetch", parents=[common], help="download / update the cached M1 history")
     ft.add_argument("--from", dest="start"); ft.add_argument("--refresh", action="store_true")
@@ -1648,11 +1742,16 @@ def main():
     if a.loss_limit: cfg.daily_loss_limit = a.loss_limit
     if a.compound: cfg.compounding = True; cfg.boost = False
     if a.no_boost: cfg.boost = False
-    # ML Exit Model args
+    # ML Exit Model args (disabled by default)
+    cfg.ml_enabled = a.ml_enabled
     if a.ml_model: cfg.ml_model = a.ml_model
     if a.ml_threshold is not None: cfg.ml_threshold = a.ml_threshold
-    if a.no_ml: cfg.ml_enabled = False
     if a.ml_max_losses is not None: cfg.ml_max_consecutive_losses = a.ml_max_losses
+    # ATR Floor Filter args
+    cfg.atr_floor = a.atr_floor
+    cfg.atr_floor_mode = a.atr_floor_mode
+    cfg.atr_floor_percentile = a.atr_floor_percentile
+    cfg.atr_floor_lookback = a.atr_floor_lookback
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[
         logging.StreamHandler(sys.stdout)] + ([logging.FileHandler(path_of(cfg.log_file))] if a.cmd == "live" else []))
